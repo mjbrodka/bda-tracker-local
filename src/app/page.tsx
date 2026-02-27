@@ -1,10 +1,8 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
 import * as XLSX from "xlsx";
 
-import { createClient } from "@/app/lib/supabase/client";
 import { computeRows, type TrackerRow } from "./libcompute";
 
 function normalizeKey(s: string) {
@@ -94,10 +92,8 @@ function canonicalBn(raw: unknown) {
   ) {
     return "OS/SS";
   }
-  // Also catch strings like "OS/SS BN" or "OS-SS BN" etc.
   if (/^OS\s*[-/&]?\s*SS(\s*BN)?$/i.test(s)) return "OS/SS";
 
-  // If it starts with digits, keep the leading numeric token only: "1651 AR" -> "1651"
   const m = s.match(/^(\d{3,6})\b/);
   if (m) return m[1];
 
@@ -206,48 +202,54 @@ function normalizeLoadedState(st: Partial<TrackerState>) {
 
 type HistoryRow = {
   id: number;
-  tracker_id: number;
   state: any;
   saved_at: string;
-  saved_by_email: string | null;
+  saved_by_label: string | null;
 };
 
-function badgeStyle(bg: string, fg: string): React.CSSProperties {
-  return {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: 6,
-    padding: "4px 10px",
-    borderRadius: 999,
-    fontSize: 12,
-    fontWeight: 700,
-    background: bg,
-    color: fg,
-    border: "1px solid rgba(255,255,255,0.18)",
-    userSelect: "none",
-  };
+const LS_STATE_KEY = "bda_tracker_state_v1";
+const LS_HISTORY_KEY = "bda_tracker_history_v1";
+const HISTORY_LIMIT = 25;
+
+function readLocal<T>(key: string): T | null {
+  try {
+    if (typeof window === "undefined") return null;
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
 }
 
-function normalizeEmail(email: string | null | undefined) {
-  return String(email ?? "").trim().toLowerCase();
+function writeLocal(key: string, value: any) {
+  try {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // ignore quota / storage errors
+  }
+}
+
+function downloadText(filename: string, text: string) {
+  const blob = new Blob([text], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
 }
 
 export default function Home() {
-  const router = useRouter();
-  const supabase = useMemo(() => createClient(), []);
-
   const [day, setDay] = useState<number>(DEFAULT_STATE.day);
   const [useAttrition, setUseAttrition] = useState<boolean>(DEFAULT_STATE.useAttrition);
   const [rows, setRows] = useState<TrackerRow[]>(DEFAULT_STATE.rows);
 
   const [isDragging, setIsDragging] = useState(false);
-  const [isAuthed, setIsAuthed] = useState<boolean>(false);
   const [status, setStatus] = useState<string>("");
-
-  // Editor gating (source of truth: public.tracker_editor_emails)
-  const [userEmail, setUserEmail] = useState<string | null>(null);
-  const [isEditor, setIsEditor] = useState<boolean>(false);
-  const [editorChecked, setEditorChecked] = useState<boolean>(false);
 
   // Search + sort + last-updated display
   const [query, setQuery] = useState<string>("");
@@ -256,110 +258,75 @@ export default function Home() {
   const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
   const [lastUpdatedBy, setLastUpdatedBy] = useState<string | null>(null);
 
-  // History UI
+  // History UI (local)
   const [showHistory, setShowHistory] = useState(false);
-  const [historyBusy, setHistoryBusy] = useState(false);
   const [history, setHistory] = useState<HistoryRow[]>([]);
 
-  // Throttle history snapshots (autosave can be frequent)
+  const saveTimer = useRef<number | null>(null);
   const lastHistoryWriteAtRef = useRef<number>(0);
 
-  const readOnly = editorChecked ? !isEditor : true;
-
-  async function checkIsEditor(email: string | null) {
-    const e = normalizeEmail(email);
-    if (!e) return false;
-
-    // Preferred: ask the allowlist table directly.
-    // NOTE: This requires tracker_editor_emails to be readable to authenticated users,
-    // or you can loosen with a policy: SELECT to authenticated using (true).
-    const { data, error } = await supabase
-      .from("tracker_editor_emails")
-      .select("email")
-      .ilike("email", e)
-      .limit(1);
-
-    if (error) {
-      // If the editor table is not readable due to RLS, don't spam viewers;
-      // fail closed (viewer) and show one status for debugging.
-      setStatus(`Editor check failed (defaulting to viewer): ${error.message}`);
-      return false;
-    }
-
-    return (data ?? []).length > 0;
+  function loadHistoryFromLocal() {
+    const h = readLocal<HistoryRow[]>(LS_HISTORY_KEY);
+    setHistory(Array.isArray(h) ? h.slice(0, HISTORY_LIMIT) : []);
   }
 
-  async function loadHistory() {
-    if (!isAuthed) return;
-    setHistoryBusy(true);
-    try {
-      const { data, error } = await supabase
-        .from("global_tracker_state_history")
-        .select("id, tracker_id, state, saved_at, saved_by_email")
-        .eq("tracker_id", 1)
-        .order("saved_at", { ascending: false })
-        .limit(25);
+  function pushHistorySnapshot(stateToSave: TrackerState, label: string | null) {
+    const nowIso = new Date().toISOString();
+    const prev = readLocal<HistoryRow[]>(LS_HISTORY_KEY) ?? [];
+    const nextId = (prev[0]?.id ?? 0) + 1;
 
-      if (error) {
-        setStatus(`History load failed: ${error.message}`);
-        return;
-      }
-      setHistory((data ?? []) as HistoryRow[]);
-    } finally {
-      setHistoryBusy(false);
+    const next: HistoryRow = {
+      id: nextId,
+      state: stateToSave,
+      saved_at: nowIso,
+      saved_by_label: label,
+    };
+
+    const merged = [next, ...prev].slice(0, HISTORY_LIMIT);
+    writeLocal(LS_HISTORY_KEY, merged);
+    setHistory(merged);
+  }
+
+  function persistLocalState(stateToSave: TrackerState, reason: string, snapshot: boolean) {
+    const nowIso = new Date().toISOString();
+    writeLocal(LS_STATE_KEY, stateToSave);
+    setLastUpdatedAt(nowIso);
+    setLastUpdatedBy("Local");
+    setStatus(reason);
+
+    if (snapshot) {
+      pushHistorySnapshot(stateToSave, "Local");
+      lastHistoryWriteAtRef.current = Date.now();
     }
   }
 
-  // ---- LOAD on mount ----
+  function saveNow() {
+    const stateToSave: TrackerState = { day, useAttrition, rows };
+    persistLocalState(stateToSave, "Saved locally.", true);
+  }
+
+  // ---- LOAD on mount (local) ----
   useEffect(() => {
-    (async () => {
-      setStatus("Loading…");
+    setStatus("Loading local state…");
 
-      const { data: authData, error: authErr } = await supabase.auth.getUser();
-      const authed = !!authData?.user && !authErr;
-      setIsAuthed(authed);
-
-      const email = authData?.user?.email ?? null;
-      setUserEmail(email);
-
-      if (!authed) {
-        router.replace("/login");
-        return;
-      }
-
-      // Determine editor status (fail closed to viewer)
-      const editor = await checkIsEditor(email);
-      setIsEditor(editor);
-      setEditorChecked(true);
-
-      const { data, error } = await supabase
-        .from("global_tracker_state")
-        .select("state, updated_at, updated_by_email")
-        .eq("id", 1)
-        .maybeSingle();
-
-      if (error) {
-        setStatus(`Load failed: ${error.message}`);
-        return;
-      }
-
-      setLastUpdatedAt((data as any)?.updated_at ?? null);
-      setLastUpdatedBy((data as any)?.updated_by_email ?? null);
-
-      if (!data?.state) {
-        setStatus("No global state yet.");
-        await loadHistory();
-        return;
-      }
-
-      const st = normalizeLoadedState(safeParseState(data.state));
+    const saved = readLocal<any>(LS_STATE_KEY);
+    if (saved) {
+      const st = normalizeLoadedState(safeParseState(saved));
       setDay(st.day);
       setUseAttrition(st.useAttrition);
       setRows(st.rows);
 
-      setStatus(editor ? "Loaded global tracker (editor)." : "Loaded global tracker (viewer).");
-      await loadHistory();
-    })();
+      // best-effort timestamps (store separately next time)
+      setLastUpdatedAt(new Date().toISOString());
+      setLastUpdatedBy("Local");
+      setStatus("Loaded local tracker.");
+    } else {
+      setLastUpdatedAt(null);
+      setLastUpdatedBy(null);
+      setStatus("No local state yet. Using defaults.");
+    }
+
+    loadHistoryFromLocal();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -414,11 +381,6 @@ export default function Home() {
     });
   }, [rows, query]);
 
-  /**
-   * IMPORTANT FIX:
-   * Canonicalize BN *before* computeRows so summaries group correctly.
-   * This is what fixes "1651 AR" showing under Other Units.
-   */
   const filteredComputedInputRows = useMemo(() => {
     return filteredInputRows.map((r) => ({
       ...r,
@@ -426,13 +388,11 @@ export default function Home() {
     }));
   }, [filteredInputRows]);
 
-  // ---- compute (based on filtered rows so search affects summaries/bars/computed) ----
   const { bnSummaries, computedRows } = useMemo(
     () => computeRows(filteredComputedInputRows, { day, useAttrition, manualWins: true }),
     [filteredComputedInputRows, day, useAttrition]
   );
 
-  // ---- 165 totals for top bar (computed rows) ----
   const bcgComputedRows = useMemo(() => computedRows.filter((r) => is165BcgUnit(r.bn)), [computedRows]);
 
   const bcgTotals = useMemo(() => {
@@ -446,11 +406,9 @@ export default function Home() {
   const bcgRemPct = bcgTotals.onHand > 0 ? (bcgTotals.remaining / bcgTotals.onHand) * 100 : 0;
   const bcgDesPct = bcgTotals.onHand > 0 ? (bcgTotals.destroyed / bcgTotals.onHand) * 100 : 0;
 
-  // ---- Split BN summaries into 165 group + other (bars by unit) ----
   const bcgUnitSummaries = useMemo(() => bnSummaries.filter((bn) => is165BcgUnit(bn.bn)), [bnSummaries]);
   const otherUnitSummaries = useMemo(() => bnSummaries.filter((bn) => !is165BcgUnit(bn.bn)), [bnSummaries]);
 
-  // ---- Sort helpers ----
   function sortSummaries(list: typeof bnSummaries) {
     const arr = [...list];
     if (sortMode === "BN_ASC") arr.sort((a, b) => String(a.bn).localeCompare(String(b.bn)));
@@ -468,151 +426,50 @@ export default function Home() {
     return arr;
   }
 
-  // Keep the all-units list for the summary tables below
   const sortedBnSummaries = useMemo(() => sortSummaries(bnSummaries), [bnSummaries, sortMode]);
   const sortedBcgUnitSummaries = useMemo(() => sortSummaries(bcgUnitSummaries), [bcgUnitSummaries, sortMode]);
   const sortedOtherUnitSummaries = useMemo(() => sortSummaries(otherUnitSummaries), [otherUnitSummaries, sortMode]);
 
-  async function writeHistorySnapshot(stateToSave: TrackerState, email: string | null, userId: string | null) {
-    const { error } = await supabase.from("global_tracker_state_history").insert({
-      tracker_id: 1,
-      state: stateToSave,
-      saved_by_email: email,
-      saved_by_user_id: userId,
-    });
-    if (error) {
-      setStatus((s) => (s.includes("History") ? s : `${s} (History write failed: ${error.message})`));
-    }
-  }
-
-  async function persistGlobalState(stateToSave: TrackerState, reason: string) {
-    if (!isAuthed) {
-      router.replace("/login");
-      return;
-    }
-
-    const { data: authData } = await supabase.auth.getUser();
-    const userId = authData.user?.id ?? null;
-    const email = authData.user?.email ?? null;
-
-    const nowIso = new Date().toISOString();
-
-    const { error } = await supabase
-      .from("global_tracker_state")
-      .upsert(
-        {
-          id: 1,
-          state: stateToSave,
-          updated_at: nowIso,
-          updated_by_user_id: userId,
-          updated_by_email: email,
-        },
-        { onConflict: "id" }
-      );
-
-    if (error) {
-      setStatus(`${reason} failed: ${error.message}`);
-      return;
-    }
-
-    setLastUpdatedAt(nowIso);
-    setLastUpdatedBy(email);
-    setStatus(`${reason}.`);
-
-    await loadHistory();
-  }
-
-  async function saveNow() {
-    if (readOnly) return;
-
-    setStatus("Saving…");
-    const stateToSave: TrackerState = { day, useAttrition, rows };
-
-    await persistGlobalState(stateToSave, "Saved (global)");
-
-    const { data: authData } = await supabase.auth.getUser();
-    const userId = authData.user?.id ?? null;
-    const email = authData.user?.email ?? null;
-
-    await writeHistorySnapshot(stateToSave, email, userId);
-    lastHistoryWriteAtRef.current = Date.now();
-    await loadHistory();
-  }
-
-  // ---- AUTOSAVE (editors only; never run for viewers) ----
-  const saveTimer = useRef<number | null>(null);
+  // ---- AUTOSAVE (local) ----
   useEffect(() => {
-    if (!isAuthed) return;
-    if (readOnly) return; // ✅ viewers never autosave
-
     if (saveTimer.current) window.clearTimeout(saveTimer.current);
 
-    saveTimer.current = window.setTimeout(async () => {
+    saveTimer.current = window.setTimeout(() => {
       const stateToSave: TrackerState = { day, useAttrition, rows };
-      const { data: authData } = await supabase.auth.getUser();
-      const userId = authData.user?.id ?? null;
-      const email = authData.user?.email ?? null;
+      persistLocalState(stateToSave, "Autosaved locally.", false);
 
-      const nowIso = new Date().toISOString();
-
-      const { error } = await supabase
-        .from("global_tracker_state")
-        .upsert(
-          {
-            id: 1,
-            state: stateToSave,
-            updated_at: nowIso,
-            updated_by_user_id: userId,
-            updated_by_email: email,
-          },
-          { onConflict: "id" }
-        );
-
-      if (error) {
-        setStatus(`Autosave failed: ${error.message}`);
-        return;
-      }
-
-      setLastUpdatedAt(nowIso);
-      setLastUpdatedBy(email);
-      setStatus("Autosaved (global).");
-
+      // Throttle history snapshots (max ~1/min)
       const nowMs = Date.now();
       if (nowMs - lastHistoryWriteAtRef.current >= 60_000) {
-        await writeHistorySnapshot(stateToSave, email, userId);
+        pushHistorySnapshot(stateToSave, "Local");
         lastHistoryWriteAtRef.current = nowMs;
-        await loadHistory();
       }
     }, 800);
 
     return () => {
       if (saveTimer.current) window.clearTimeout(saveTimer.current);
     };
-  }, [isAuthed, readOnly, day, useAttrition, rows, supabase, router]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [day, useAttrition, rows]);
 
-  async function restoreFromHistory(h: HistoryRow) {
-    if (readOnly) return;
-
+  function restoreFromHistory(h: HistoryRow) {
     try {
       const restored = normalizeLoadedState(safeParseState(h.state));
-
       setDay(restored.day);
       setUseAttrition(restored.useAttrition);
       setRows(restored.rows);
 
-      setStatus(`Restoring snapshot #${h.id}…`);
-      await persistGlobalState(restored, `Restored snapshot #${h.id}`);
-
-      const { data: authData } = await supabase.auth.getUser();
-      const userId = authData.user?.id ?? null;
-      const email = authData.user?.email ?? null;
-
-      await writeHistorySnapshot(restored, email, userId);
-      lastHistoryWriteAtRef.current = Date.now();
-      await loadHistory();
+      persistLocalState(restored, `Restored snapshot #${h.id}.`, true);
     } catch (e: any) {
       setStatus(`Restore failed: ${e?.message ?? "Unknown error"}`);
     }
+  }
+
+  function clearAllLocal() {
+    const ok = window.confirm("Clear all rows and overwrite local state? This cannot be undone (history remains).");
+    if (!ok) return;
+    setRows([]);
+    setStatus("Cleared rows (not yet saved).");
   }
 
   function exportExcel() {
@@ -647,8 +504,6 @@ export default function Home() {
   }
 
   async function importExcel(file: File, mode: "replace" | "append") {
-    if (readOnly) return;
-
     if (!file.name.toLowerCase().endsWith(".xlsx")) {
       alert("Upload a .xlsx Excel file only.");
       return;
@@ -703,6 +558,7 @@ export default function Home() {
     }
 
     setRows((prev) => (mode === "replace" ? parsed : [...prev, ...parsed]));
+    setStatus(mode === "replace" ? "Imported Excel (replace). Not yet saved." : "Imported Excel (append). Not yet saved.");
   }
 
   function onDrop(e: React.DragEvent<HTMLDivElement>) {
@@ -712,54 +568,41 @@ export default function Home() {
     if (file) importExcel(file, "replace");
   }
 
+  function exportJsonBackup() {
+    const stateToSave: TrackerState = { day, useAttrition, rows };
+    const name = `bda_tracker_backup_day${day}_${new Date().toISOString().slice(0, 10)}.json`;
+    downloadText(name, JSON.stringify(stateToSave, null, 2));
+  }
+
+  async function importJsonBackup(file: File) {
+    try {
+      const text = await file.text();
+      const obj = JSON.parse(text);
+      const st = normalizeLoadedState(safeParseState(obj));
+      setDay(st.day);
+      setUseAttrition(st.useAttrition);
+      setRows(st.rows);
+      setStatus("Loaded JSON backup. Not yet saved.");
+    } catch (e: any) {
+      alert(`JSON import failed: ${e?.message ?? "Unknown error"}`);
+    }
+  }
+
   return (
     <main style={{ padding: 20, maxWidth: 1200 }}>
       {/* Header */}
       <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
-        <div style={{ display: "grid", gap: 6 }}>
-          <h1 style={{ margin: 0 }}>BDA Tracker</h1>
-
-          <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-            <div style={{ fontSize: 13, opacity: 0.85 }}>
-              Last updated: <strong>{formatLastUpdated(lastUpdatedAt)}</strong>
-              {lastUpdatedBy ? (
-                <>
-                  {" "}
-                  by <strong>{lastUpdatedBy}</strong>
-                </>
-              ) : null}
-            </div>
-
-            {editorChecked ? (
-              readOnly ? (
-                <span style={badgeStyle("rgba(255, 193, 7, 0.15)", "rgba(255, 193, 7, 0.95)")}>Read-only (viewer)</span>
-              ) : (
-                <span style={badgeStyle("rgba(0, 255, 163, 0.12)", "rgba(0, 255, 163, 0.95)")}>Editor</span>
-              )
-            ) : (
-              <span style={badgeStyle("rgba(160,160,160,0.12)", "rgba(220,220,220,0.95)")}>Checking access…</span>
-            )}
-
-            {userEmail ? (
-              <span style={{ fontSize: 12, opacity: 0.75, fontFamily: "monospace" }}>{userEmail}</span>
+        <div style={{ display: "grid", gap: 4 }}>
+          <h1 style={{ margin: 0 }}>BDA Tracker (Local)</h1>
+          <div style={{ fontSize: 13, opacity: 0.85 }}>
+            Last saved: <strong>{formatLastUpdated(lastUpdatedAt)}</strong>
+            {lastUpdatedBy ? (
+              <>
+                {" "}
+                by <strong>{lastUpdatedBy}</strong>
+              </>
             ) : null}
           </div>
-
-          {editorChecked && readOnly ? (
-            <div
-              style={{
-                marginTop: 6,
-                padding: "10px 12px",
-                border: "1px solid rgba(255,255,255,0.18)",
-                borderRadius: 10,
-                background: "rgba(255, 193, 7, 0.08)",
-                fontSize: 13,
-                opacity: 0.95,
-              }}
-            >
-              You have view-only access. Editing, autosave, and uploads are disabled.
-            </div>
-          ) : null}
         </div>
 
         <div style={{ marginLeft: "auto", display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
@@ -779,13 +622,29 @@ export default function Home() {
 
           <div style={{ fontFamily: "monospace", opacity: 0.8 }}>{status}</div>
 
-          <button onClick={saveNow} disabled={!isAuthed || readOnly}>
-            Save
-          </button>
+          <button onClick={saveNow}>Save</button>
 
           <button onClick={exportExcel} disabled={rows.length === 0}>
             Export (.xlsx)
           </button>
+
+          <button onClick={exportJsonBackup} disabled={rows.length === 0}>
+            Backup (.json)
+          </button>
+
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+            <input
+              type="file"
+              accept=".json"
+              style={{ display: "none" }}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) importJsonBackup(f);
+                e.currentTarget.value = "";
+              }}
+            />
+            <span style={{ padding: "6px 10px", border: "1px solid #666" }}>Load Backup…</span>
+          </label>
         </div>
       </div>
 
@@ -793,16 +652,11 @@ export default function Home() {
       {showHistory ? (
         <div style={{ border: "1px solid #444", padding: 12, marginTop: 12, marginBottom: 18, background: "#111" }}>
           <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-            <div style={{ fontWeight: 700 }}>History (last 25)</div>
-            <button onClick={loadHistory} disabled={historyBusy}>
-              {historyBusy ? "Refreshing…" : "Refresh"}
-            </button>
+            <div style={{ fontWeight: 700 }}>History (last {HISTORY_LIMIT})</div>
+            <button onClick={loadHistoryFromLocal}>Refresh</button>
             <div style={{ fontSize: 12, opacity: 0.8 }}>
               Autosave snapshots are throttled (max ~1/min). Manual Save and Restore always snapshot.
             </div>
-            {editorChecked && readOnly ? (
-              <div style={{ marginLeft: "auto", fontSize: 12, opacity: 0.85 }}>Restore is disabled in view-only mode.</div>
-            ) : null}
           </div>
 
           <div style={{ marginTop: 10, overflowX: "auto" }}>
@@ -827,13 +681,11 @@ export default function Home() {
                     <tr key={h.id}>
                       <td>{h.id}</td>
                       <td>{formatLastUpdated(h.saved_at)}</td>
-                      <td>{h.saved_by_email ?? "—"}</td>
+                      <td>{h.saved_by_label ?? "—"}</td>
                       <td>Day {d}</td>
                       <td>{rcount}</td>
                       <td>
-                        <button onClick={() => restoreFromHistory(h)} disabled={readOnly}>
-                          Restore
-                        </button>
+                        <button onClick={() => restoreFromHistory(h)}>Restore</button>
                       </td>
                     </tr>
                   );
@@ -857,31 +709,22 @@ export default function Home() {
       <div
         onDragEnter={(e) => {
           e.preventDefault();
-          if (!readOnly) setIsDragging(true);
+          setIsDragging(true);
         }}
         onDragOver={(e) => {
           e.preventDefault();
-          if (!readOnly) setIsDragging(true);
+          setIsDragging(true);
         }}
         onDragLeave={(e) => {
           e.preventDefault();
-          if (!readOnly) setIsDragging(false);
+          setIsDragging(false);
         }}
-        onDrop={(e) => {
-          if (readOnly) {
-            e.preventDefault();
-            setIsDragging(false);
-            return;
-          }
-          onDrop(e);
-        }}
+        onDrop={onDrop}
         style={{
           border: "2px dashed #666",
           padding: 20,
           marginBottom: 20,
           background: isDragging ? "#222" : "transparent",
-          opacity: readOnly ? 0.55 : 1,
-          pointerEvents: readOnly ? "none" : "auto",
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
@@ -891,29 +734,17 @@ export default function Home() {
               type="file"
               accept=".xlsx"
               style={{ display: "none" }}
-              disabled={readOnly}
               onChange={(e) => {
                 const file = e.target.files?.[0];
                 if (file) importExcel(file, "replace");
                 e.currentTarget.value = "";
               }}
             />
-            <span
-              style={{
-                padding: "6px 10px",
-                border: "1px solid #666",
-                cursor: readOnly ? "not-allowed" : "pointer",
-                opacity: readOnly ? 0.6 : 1,
-              }}
-            >
-              Browse…
-            </span>
+            <span style={{ padding: "6px 10px", border: "1px solid #666", cursor: "pointer" }}>Browse…</span>
           </label>
 
           <button
-            disabled={readOnly}
             onClick={() => {
-              if (readOnly) return;
               const input = document.createElement("input");
               input.type = "file";
               input.accept = ".xlsx";
@@ -937,25 +768,18 @@ export default function Home() {
       <div style={{ display: "flex", gap: 20, marginBottom: 20, flexWrap: "wrap" }}>
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
           <div style={{ width: 60 }}>Day</div>
-          <input
-            type="range"
-            min={1}
-            max={5}
-            value={day}
-            onChange={(e) => setDayAndRecalc(e.target.value)}
-            disabled={readOnly}
-          />
+          <input type="range" min={1} max={5} value={day} onChange={(e) => setDayAndRecalc(e.target.value)} />
           <div style={{ width: 70, textAlign: "right" }}>Day {day}</div>
         </div>
-        <label style={{ display: "flex", gap: 8, alignItems: "center", opacity: readOnly ? 0.65 : 1 }}>
-          <input
-            type="checkbox"
-            checked={useAttrition}
-            onChange={(e) => setUseAttrition(e.target.checked)}
-            disabled={readOnly}
-          />
+        <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <input type="checkbox" checked={useAttrition} onChange={(e) => setUseAttrition(e.target.checked)} />
           Apply attrition over time
         </label>
+
+        <div style={{ marginLeft: "auto", display: "flex", gap: 10 }}>
+          <button onClick={() => setRows((p) => [...p, newRow(day)])}>+ Add Row</button>
+          <button onClick={clearAllLocal}>Clear</button>
+        </div>
       </div>
 
       {/* 165 BCG Total Bar */}
@@ -1041,16 +865,6 @@ export default function Home() {
         )}
       </div>
 
-      {/* Row actions */}
-      <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginBottom: 12 }}>
-        <button disabled={readOnly} onClick={() => setRows((p) => [...p, newRow(day)])}>
-          + Add Row
-        </button>
-        <button disabled={readOnly} onClick={() => setRows([])}>
-          Clear
-        </button>
-      </div>
-
       {/* Input Rows */}
       <h2>Input Rows</h2>
       <div style={{ fontSize: 12, opacity: 0.8, marginBottom: 8 }}>
@@ -1082,19 +896,13 @@ export default function Home() {
             return (
               <tr key={r.id}>
                 <td>
-                  <input
-                    value={r.bn}
-                    onChange={(e) => updateRow(r.id, { bn: e.target.value })}
-                    style={{ width: "100%" }}
-                    disabled={readOnly}
-                  />
+                  <input value={r.bn} onChange={(e) => updateRow(r.id, { bn: e.target.value })} style={{ width: "100%" }} />
                 </td>
                 <td>
                   <input
                     value={r.equipmentType}
                     onChange={(e) => updateRow(r.id, { equipmentType: e.target.value })}
                     style={{ width: "100%" }}
-                    disabled={readOnly}
                   />
                 </td>
                 <td>
@@ -1104,7 +912,6 @@ export default function Home() {
                     value={r.onHand}
                     onChange={(e) => updateRow(r.id, { onHand: Number(e.target.value) })}
                     style={{ width: "100%" }}
-                    disabled={readOnly}
                   />
                 </td>
                 {[0, 1, 2, 3, 4].map((idx) => (
@@ -1115,16 +922,13 @@ export default function Home() {
                       value={d[idx] ?? 0}
                       onChange={(e) => updateDestroyedByDay(r.id, idx, Number(e.target.value))}
                       style={{ width: "100%" }}
-                      disabled={readOnly}
                     />
                   </td>
                 ))}
                 <td style={{ fontFamily: "monospace", textAlign: "right" }}>{totalDestroyed}</td>
                 <td style={{ fontFamily: "monospace", textAlign: "right" }}>{inferred.toFixed(2)}%</td>
                 <td>
-                  <button disabled={readOnly} onClick={() => deleteRow(r.id)}>
-                    Delete
-                  </button>
+                  <button onClick={() => deleteRow(r.id)}>Delete</button>
                 </td>
               </tr>
             );
